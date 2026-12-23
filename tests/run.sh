@@ -13,7 +13,7 @@ group() { # port, name, test arguments
   for _ in $(seq 60); do grep -q ready "target/rig-$name.log" && break; kill -0 $rig 2>/dev/null || break; sleep 0.25; done
   local code=1
   if grep -q ready "target/rig-$name.log"; then
-    WATCHTOWER_RIG=$port WATCHTOWER_DATA="$PWD/target/test-$name" cargo test -- "$@" > "target/test-$name.log" 2>&1; code=$?
+    WATCHTOWER_RIG=$port WATCHTOWER_UPDATES="http://127.0.0.1:$((port + 1))/updates" WATCHTOWER_DATA="$PWD/target/test-$name" cargo test -- "$@" > "target/test-$name.log" 2>&1; code=$?
   else echo "The simulated cameras did not start" > "target/test-$name.log"; fi
   "$PY" -c "import urllib.request as u; u.urlopen('http://127.0.0.1:$((port + 1))/down')" 2>/dev/null
   kill $rig 2>/dev/null

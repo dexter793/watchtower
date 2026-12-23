@@ -111,6 +111,22 @@ fn finds_the_second_lens() {
     assert_eq!(paths, [("101".into(), "102".into()), ("201".into(), "202".into())]);
 }
 
+/// Every answer comes seconds late, as on weak Wi-Fi.
+#[test]
+fn waits_for_a_slow_camera() {
+    if !on() { return }
+    let ask = Camera { main_url: String::new(), sub_url: String::new(), http_port: port() + 4, ..cam(1) };
+    let t = Instant::now();
+    let found = onvif::setup(&ask).unwrap();
+    assert!(found.len() == 1 && found[0].1.is_ok());
+    assert!(t.elapsed() > Duration::from_secs(12), "the camera was not slow");
+    let c = &found[0].0;
+    let s = Stream::start(spec(c, c.grid_auth(), None), egui::Context::default());
+    wait("live picture", 40, || s.status() == Status::Live);
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!((s.status(), s.drops.load(Relaxed)), (Status::Live, 0));
+}
+
 #[test]
 fn record_play_export_snapshot() {
     if !on() { return }
@@ -299,8 +315,17 @@ fn clicks_through_the_interface() {
     h.get_all_by_label("Remove camera").last().unwrap().click();
     until(&mut h, "removal", 5, |a| a.cams.len() == 5 && a.cfg.cameras.iter().all(|c| c.id != 2));
 
-    // A setting is saved straight away.
+    // An update is found and offered.
     click(&mut h, "Settings");
+    h.run_steps(6);
+    h.get_by_label("Check for updates").scroll_to_me();
+    click(&mut h, "Check for updates");
+    until(&mut h, "the update", 15, |a| matches!(&a.update, crate::update::State::Available(r) if r.version == "99.0.0"));
+    h.run_steps(6);
+    h.get_by_label("Update now");
+    h.get_by_role_and_label(egui::Role::CheckBox, "Fill the tiles").scroll_to_me();
+
+    // A setting is saved straight away.
     h.run_steps(6);
     h.get_by_role_and_label(egui::Role::CheckBox, "Fill the tiles").click();
     h.run_steps(3);

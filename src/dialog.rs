@@ -103,7 +103,24 @@ impl CameraDialog {
                 });
             });
         }
+        if self.sources.iter().any(|s| s.tex.is_none()) {
+            copy_details(ui);
+        }
     }
+}
+
+/// For asking for help: what was tried and how the camera answered, without the login.
+fn copy_details(ui: &mut egui::Ui) {
+    let id = egui::Id::unique("details-copied");
+    let copied = ui.data(|d| d.get_temp::<std::time::Instant>(id)).is_some_and(|t| t.elapsed().as_secs() < 3);
+    ui.horizontal(|ui| {
+        if button(ui, ph::COPY, if copied { "Copied" } else { "Copy details" }, Look::Plain).clicked() {
+            ui.ctx().copy_text(onvif::details());
+            ui.data_mut(|d| d.insert_temp(id, std::time::Instant::now()));
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(3));
+        }
+        ui.label(dim("What the camera answered. Your password is not included."));
+    });
 }
 
 impl App {
@@ -160,7 +177,11 @@ impl App {
                     }
                     ui.spacing_mut().item_spacing.y = 12.0;
                     ui.add_space(2.0);
-                    if d.found.iter().any(|f| f.ip == d.cam.host && f.name.starts_with("CS-")) {
+                    let chosen = d.found.iter().find(|f| f.ip == d.cam.host).map_or("", |f| &f.name);
+                    if chosen.contains("DS-7") || chosen.contains("DS-8") || chosen.contains("DS-9") {
+                        ui.add(egui::Label::new(dim("This is a Hikvision recorder with its own cameras. Use the recorder's user name and password.")).wrap());
+                    }
+                    if chosen.starts_with("CS-") {
                         ui.add(egui::Label::new(dim("This is an EZVIZ camera. The user name is admin, and the password is the verification code on its label. If it refuses, turn on RTSP for it in the EZVIZ app.")).wrap());
                     }
                 }
@@ -178,6 +199,9 @@ impl App {
                         ui.colored_label(RED, ph::WARNING_CIRCLE);
                         ui.colored_label(RED, e);
                     });
+                }
+                if d.error.is_some() {
+                    copy_details(ui);
                 }
                 if let Some(t) = &d.preview {
                     ui.add(egui::Image::new(t).max_width(260.0).corner_radius(6.0));
@@ -224,7 +248,7 @@ impl App {
                     save = ui.add_enabled_ui(picked > 0, |ui| button(ui, "", &label, Look::Primary)).inner.clicked();
                 } else if d.testing {
                     ui.spinner();
-                    ui.label(dim("Connecting to the camera"));
+                    ui.label(dim("Connecting. On slow Wi-Fi this can take a minute or two."));
                 } else if ok {
                     save = button(ui, "", if new { "Add camera" } else { "Save" }, Look::Primary).clicked();
                 } else {

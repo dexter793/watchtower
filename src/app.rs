@@ -5,7 +5,7 @@ use crate::events::{Kind, Log};
 use crate::recordings::Recordings;
 use crate::stream::{Spec, Status, Stream};
 use crate::theme::{self, *};
-use crate::{audio, net, onvif, proc, recorder};
+use crate::{audio, net, onvif, proc, recorder, update};
 use egui::{pos2, vec2, Align2, Color32, Rect, Sense, TextureHandle, Ui};
 use egui_phosphor::regular as ph;
 use std::path::PathBuf;
@@ -33,6 +33,7 @@ pub enum Msg {
     Used(u64, usize),
     Folder(bool, PathBuf),
     Exported(Result<PathBuf, String>),
+    Update(update::State),
 }
 
 /// Things a screen asks for, done after it has been drawn.
@@ -131,6 +132,7 @@ pub struct App {
     limits: Arc<Mutex<(PathBuf, u32, u32)>>,
     pub fullscreen: bool,
     pub autostart: bool,
+    pub update: update::State,
     awake: bool,
     shot: Option<(Instant, PathBuf)>,
 }
@@ -190,6 +192,7 @@ impl App {
             limits,
             fullscreen: false,
             autostart: proc::autostart_enabled(),
+            update: Default::default(),
             awake: false,
             shot: None,
             cfg,
@@ -209,6 +212,12 @@ impl App {
             "activity" => self.page = Page::Activity,
             "cameras" => self.page = Page::Cameras,
             "settings" => self.page = Page::Settings,
+            // Once only: the updated WatchTower starts with the same instructions.
+            "update" if std::fs::remove_file(crate::config::data_dir().join("update-once")).is_ok() => {
+                if let Ok(Some(r)) = update::check() {
+                    self.update_now(r, ctx);
+                }
+            }
             "add" => {
                 self.page = Page::Cameras;
                 self.act(Act::Add, ctx);
@@ -216,6 +225,35 @@ impl App {
             _ => {}
         }
         self.shot = Some((Instant::now() + Duration::from_secs(secs.parse().unwrap_or(5)), file.into()));
+    }
+
+    pub fn check_for_updates(&mut self, ctx: &egui::Context) {
+        self.update = update::State::Checking;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Update(match update::check() {
+                Ok(Some(r)) => update::State::Available(r),
+                Ok(None) => update::State::Current,
+                Err(e) => update::State::Failed(e),
+            }));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Downloads and installs. WatchTower closes and comes back by itself.
+    pub fn update_now(&mut self, r: update::Release, ctx: &egui::Context) {
+        self.update = update::State::Downloading(0);
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let send = |s| {
+                let _ = tx.send(Msg::Update(s));
+                ctx.request_repaint();
+            };
+            match update::download(&r, |p| send(update::State::Downloading(p))).and_then(|p| update::install(&p)) {
+                Ok(()) => send(update::State::Installing),
+                Err(e) => send(update::State::Failed(e)),
+            }
+        });
     }
 
     pub fn say(&mut self, text: impl Into<String>, good: bool) {
@@ -391,6 +429,12 @@ impl App {
                     if removed > 0 {
                         self.log.add(0, "Storage", Kind::Saved, format!("Removed {removed} old recordings to stay within your limits"));
                     }
+                }
+                Msg::Update(s) => {
+                    if s == update::State::Installing {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    self.update = s;
                 }
                 Msg::Folder(rec, p) => {
                     if rec {

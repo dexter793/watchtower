@@ -189,6 +189,32 @@ impl App {
             });
             card(ui, |ui| {
                 ui.label(title("Computer"));
+                use crate::update::State;
+                let mine = concat!("WatchTower ", env!("CARGO_PKG_VERSION"));
+                let (name, help) = match &self.update {
+                    State::Idle => (mine.to_string(), "Look for a newer version.".to_string()),
+                    State::Checking => (mine.into(), "Looking for a newer version.".into()),
+                    State::Current => (mine.into(), "You have the newest version.".into()),
+                    State::Available(r) => (format!("WatchTower {} is available", r.version), "WatchTower closes, updates and opens again. Recording pauses for about a minute.".into()),
+                    State::Downloading(p) => ("Downloading the update".into(), format!("{p}% done")),
+                    State::Installing => ("Installing the update".into(), "WatchTower opens again by itself.".into()),
+                    State::Failed(e) => (mine.into(), format!("{e}.")),
+                };
+                row(ui, &name, &help, |ui| match self.update.clone() {
+                    State::Checking | State::Downloading(_) | State::Installing => {
+                        ui.spinner();
+                    }
+                    State::Available(r) => {
+                        if button(ui, "", "Update now", Look::Primary).clicked() {
+                            self.update_now(r, &ctx);
+                        }
+                    }
+                    _ => {
+                        if button(ui, "", "Check for updates", Look::Plain).clicked() {
+                            self.check_for_updates(&ctx);
+                        }
+                    }
+                });
                 row(ui, "Start with Windows", "Opens WatchTower when you sign in.", |ui| {
                     if toggle(ui, &mut self.autostart, "Start with Windows").changed() {
                         proc::set_autostart(self.autostart);
@@ -204,7 +230,6 @@ impl App {
                     ui.painter().text(rect.left_center() + vec2(90.0, 0.0), egui::Align2::LEFT_CENTER, t, font(13.0), DIM);
                 }
             });
-            ui.label(dim(format!("WatchTower {}", env!("CARGO_PKG_VERSION"))));
         });
         if self.cfg != before {
             self.save();

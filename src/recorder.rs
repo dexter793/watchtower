@@ -283,14 +283,19 @@ pub fn snapshot(cam: &Camera, folder: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     let out = folder.join(format!("{} {}.jpg", safe_name(&cam.name), Local::now().format("%Y-%m-%d %H-%M-%S")));
     let mut cmd = proc::ffmpeg();
-    cmd.args(stream::input_args(&cam.main_auth())).args(["-map", "0:v:0", "-frames:v", "1", "-q:v", "2", "-update", "1", "-y"]).arg(&out);
-    finish(cmd, Duration::from_secs(20), &cam.password).map(|_| out)
+    cmd.args(stream::picture_args(&cam.main_auth())).args(["-map", "0:v:0", "-frames:v", "1", "-q:v", "2", "-update", "1", "-y"]).arg(&out);
+    finish(cmd, Duration::from_secs(40), &cam.password).map(|_| out)
 }
 
 /// Runs ffmpeg to the end with a time limit.
-pub fn finish(mut cmd: std::process::Command, limit: Duration, password: &str) -> Result<(), String> {
+pub fn finish(cmd: std::process::Command, limit: Duration, password: &str) -> Result<(), String> {
+    engine(cmd, limit, password).map_err(|e| e.0)
+}
+
+/// The error comes in plain words and as the video engine wrote it.
+pub fn engine(mut cmd: std::process::Command, limit: Duration, password: &str) -> Result<(), (String, Vec<String>)> {
     cmd.stderr(Stdio::piped());
-    let mut child = proc::spawn(&mut cmd).map_err(|e| format!("The video engine could not start ({e})"))?;
+    let mut child = proc::spawn(&mut cmd).map_err(|e| (format!("The video engine could not start ({e})"), vec![]))?;
     let mut err = child.stderr.take().unwrap();
     let t = std::thread::spawn(move || {
         let mut b = vec![];
@@ -305,13 +310,13 @@ pub fn finish(mut cmd: std::process::Command, limit: Duration, password: &str) -
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = t.join();
-                return Err("It took too long, the camera is not answering".into());
+                let lines = t.join().unwrap_or_default();
+                return Err(("It took too long, the camera is not answering".into(), lines));
             }
         }
     };
     let lines = t.join().unwrap_or_default();
-    if ok { Ok(()) } else { Err(stream::explain(&lines, password)) }
+    if ok { Ok(()) } else { Err((stream::explain(&lines, password), lines)) }
 }
 
 /// Joins the part of a day between two times into one MP4 that plays anywhere.

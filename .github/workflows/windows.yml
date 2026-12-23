@@ -28,6 +28,9 @@ jobs:
       - name: Tests on Windows with four simulated cameras
         shell: bash
         run: FFMPEG="$PWD/ffmpeg/ffmpeg.exe" MEDIAMTX="$PWD/mtx/mediamtx.exe" tests/run.sh
+      - name: Download the published version from GitHub the way WatchTower does
+        shell: bash
+        run: WATCHTOWER_DATA="$PWD/target/github" cargo test -- --ignored --nocapture github_release
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: test-logs, path: target/*.log }

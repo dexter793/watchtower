@@ -32,7 +32,28 @@ Name: "{autodesktop}\WatchTower"; Filename: "{app}\WatchTower.exe"; Tasks: deskt
 
 [Run]
 Filename: "{app}\WatchTower.exe"; Description: "Open WatchTower"; Flags: nowait postinstall skipifsilent
+; After "Check for updates" inside WatchTower, open it again.
+Filename: "{app}\WatchTower.exe"; Flags: nowait; Check: Updating
 
 [Registry]
 ; Removes the "Start with Windows" entry, if there is one, when uninstalling.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "WatchTower"; ValueType: none; Flags: uninsdeletevalue
+
+[Code]
+function Updating: Boolean;
+begin
+  Result := ExpandConstant('{param:UPDATE|0}') = '1';
+end;
+
+// WatchTower started this update and is closing: let it finish its recordings first.
+function InitializeSetup: Boolean;
+var
+  I: Integer;
+begin
+  if Updating then
+    for I := 1 to 200 do begin
+      if not CheckForMutexes('WatchTowerRunning') then break;
+      Sleep(100);
+    end;
+  Result := True;
+end;

@@ -8,6 +8,7 @@ if (-not (Test-Path "$app\WatchTower.exe")) { throw "It did not install" }
 
 gh release download $env:MEDIAMTX_VERSION -R bluenviron/mediamtx -p "mediamtx_*_windows_amd64.zip" -O mtx.zip
 7z x -y mtx.zip -omtx | Out-Null
+$env:UPDATE_FILE = "$root\dist\WatchTower-Setup.exe"
 $rig = Start-Process -PassThru -NoNewWindow python "-u tests/rig/rig.py $app\ffmpeg.exe mtx\mediamtx.exe 8674" -RedirectStandardOutput rig.log
 foreach ($i in 1..80) { if ((Test-Path rig.log) -and (Get-Content rig.log -Raw) -match "ready") { break }; Start-Sleep -Milliseconds 250 }
 if ($rig.HasExited) { throw "The simulated cameras did not start" }
@@ -35,5 +36,27 @@ foreach ($screen in "live", "camera", "recordings", "settings") {
   if (-not (Test-Path "pictures\$screen.png")) { throw "No picture of the $screen screen" }
 }
 if (-not (Get-ChildItem rec -Recurse -Filter *.mkv | Where-Object Length -gt 100000)) { throw "Nothing was recorded" }
+
+# A real update: the installed app finds, downloads and installs a new version, closes, and opens again.
+$env:WATCHTOWER_UPDATES = "http://127.0.0.1:8675/updates"
+$env:WATCHTOWER_SHOT = "$root\pictures\after-update.png,update,10"
+$exe = "$app\WatchTower.exe"
+$want = (Get-FileHash "$root\dist\WatchTower\WatchTower.exe").Hash
+Add-Content -Path $exe -Value "old" -NoNewline   # make the installed one different
+if ((Get-FileHash $exe).Hash -eq $want) { throw "The old version was not marked" }
+New-Item -ItemType File data\update-once | Out-Null
+$before = (Get-Content data\settings.json -Raw | ConvertFrom-Json).cameras.Count
+$old = Start-Process -PassThru $exe
+$t = Get-Date
+do { Start-Sleep -Milliseconds 500; $new = Get-Process WatchTower -ErrorAction SilentlyContinue | Where-Object Id -ne $old.Id } until ($new -or ((Get-Date) - $t).TotalSeconds -gt 120)
+if (-not $new) { throw "WatchTower did not open again after the update" }
+if (-not $old.HasExited) { throw "The old WatchTower is still running" }
+if ((Get-FileHash $exe).Hash -ne $want) { throw "The update did not replace WatchTower" }
+foreach ($i in 1..60) { if (Test-Path pictures\after-update.png) { break }; Start-Sleep -Milliseconds 500 }
+if (-not (Test-Path pictures\after-update.png)) { throw "No picture after the update" }
+$after = (Get-Content data\settings.json -Raw | ConvertFrom-Json).cameras.Count
+if ($after -ne $before) { throw "Cameras were lost in the update" }
+"update: closed, replaced and reopened in {0:N0} s, {1} cameras kept" -f ((Get-Date) - $t).TotalSeconds, $after | Tee-Object -Append pictures\memory.txt
+Stop-Process -Force $new.Id
 Invoke-WebRequest http://127.0.0.1:8675/down -UseBasicParsing | Out-Null
 Stop-Process -Force $rig.Id

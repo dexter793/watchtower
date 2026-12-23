@@ -19,8 +19,10 @@ mod recorder;
 mod recordings;
 mod stream;
 mod theme;
+mod update;
 
 fn main() -> eframe::Result {
+    update::mark_running();
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("WatchTower")

@@ -7,6 +7,7 @@ use roxmltree::{Document, Node};
 use sha1::{Digest, Sha1};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -14,6 +15,20 @@ pub struct Found {
     pub ip: String,
     pub http_port: u16,
     pub name: String,
+}
+
+/// What happened during the last connection attempt, for "Copy details". Never contains the login.
+static STEPS: Mutex<Vec<String>> = Mutex::new(vec![]);
+
+fn note(s: impl Into<String>) {
+    let mut v = STEPS.lock().unwrap();
+    if v.len() < 200 {
+        v.push(s.into());
+    }
+}
+
+pub fn details() -> String {
+    format!("WatchTower {}\n{}", env!("CARGO_PKG_VERSION"), STEPS.lock().unwrap().join("\n"))
 }
 
 fn unique() -> u64 {
@@ -43,28 +58,39 @@ pub fn discover() -> Vec<Found> {
         let ips = ips.clone();
         std::thread::spawn(move || scan_video_port(&ips))
     };
-    let threads: Vec<_> = ips.iter().map(|(ip, _)| *ip).map(|ip| std::thread::spawn(move || ask(ip))).collect();
+    let threads: Vec<_> = ips.iter().map(|(ip, _)| *ip).map(|ip| std::thread::spawn(move || ask(ip, &[Ipv4Addr::new(239, 255, 255, 250)]))).collect();
     let mut all: BTreeMap<Ipv4Addr, Found> = BTreeMap::new();
     for f in threads.into_iter().flat_map(|t| t.join().unwrap_or_default()) {
         if let Ok(ip) = f.ip.parse() {
             all.insert(ip, f);
         }
     }
-    for ip in scan.join().unwrap_or_default() {
+    // Slow devices miss the general question: ask those by address.
+    let hits = scan.join().unwrap_or_default();
+    let shy: Vec<Ipv4Addr> = hits.iter().filter(|ip| !all.contains_key(ip)).copied().collect();
+    if !shy.is_empty() {
+        for f in ask(Ipv4Addr::UNSPECIFIED, &shy) {
+            if let Ok(ip) = f.ip.parse() {
+                all.insert(ip, f);
+            }
+        }
+    }
+    for ip in hits {
         all.entry(ip).or_insert_with(|| Found { ip: ip.to_string(), http_port: 80, name: "Camera".into() });
     }
     all.into_values().collect()
 }
 
-fn ask(ip: Ipv4Addr) -> Vec<Found> {
+/// Asks from one of our addresses. Stops early when every single device asked has answered.
+fn ask(ip: Ipv4Addr, to: &[Ipv4Addr]) -> Vec<Found> {
     let mut out: Vec<Found> = vec![];
     let Ok(s) = UdpSocket::bind(SocketAddr::new(IpAddr::V4(ip), 0)) else { return out };
     let _ = s.set_read_timeout(Some(Duration::from_millis(250)));
     let t = Instant::now();
     let mut sent = 0;
     let mut buf = [0u8; 16384];
-    while t.elapsed() < Duration::from_millis(3500) {
-        if sent < 3 && t.elapsed() >= Duration::from_millis(sent * 700) {
+    while t.elapsed() < Duration::from_millis(5000) && (to[0].is_multicast() || out.len() < to.len()) {
+        if sent < 3 && t.elapsed() >= Duration::from_millis(sent * 1000) {
             sent += 1;
             let id = unique();
             let kind = if sent == 2 { "" } else { "<d:Types>dn:NetworkVideoTransmitter</d:Types>" };
@@ -73,7 +99,9 @@ fn ask(ip: Ipv4Addr) -> Vec<Found> {
                 id as u32,
                 id & 0xffff_ffff_ffff
             );
-            let _ = s.send_to(msg.as_bytes(), "239.255.255.250:3702");
+            for a in to {
+                let _ = s.send_to(msg.as_bytes(), (*a, 3702));
+            }
         }
         if let Ok((n, from)) = s.recv_from(&mut buf)
             && let Some(f) = parse_match(&String::from_utf8_lossy(&buf[..n]), from.ip())
@@ -97,14 +125,22 @@ fn parse_match(xml: &str, from: IpAddr) -> Option<Found> {
     let scopes = text(d.root(), "Scopes").unwrap_or_default();
     let scope = |k: &str| {
         let pre = format!("onvif://www.onvif.org/{k}/");
-        scopes.split_whitespace().find_map(|s| s.strip_prefix(pre.as_str())).map(|s| s.replace("%20", " ").replace('_', " "))
+        scopes.split_whitespace().find_map(|s| s.strip_prefix(pre.as_str())).map(|s| s.replace("%20", " ").replace("%2F", "/").replace('_', " "))
     };
     let (name, hw) = (scope("name").unwrap_or_default(), scope("hardware").unwrap_or_default());
+    let recorder = scopes.contains("type/Network%20Video%20Storage");
+    let name = if recorder && !hw.is_empty() { String::new() } else { name };
     let name = match (name.is_empty(), hw.is_empty() || name.contains(&hw)) {
         (true, true) => "Camera".into(),
         (true, false) => hw,
         (false, true) => name,
         (false, false) => format!("{name} {hw}"),
+    };
+    let lenses = scope("VideoSourceNumber").and_then(|n| n.parse::<u32>().ok()).unwrap_or(1);
+    let name = match lenses {
+        _ if recorder => format!("{name} (recorder)"),
+        0 | 1 => name,
+        n => format!("{name} ({n} lenses)"),
     };
     Some(Found { ip, http_port: port, name })
 }
@@ -130,11 +166,11 @@ fn scan_video_port(ips: &[(Ipv4Addr, Ipv4Addr)]) -> Vec<Ipv4Addr> {
     let targets = std::sync::Mutex::new(targets);
     let hits = std::sync::Mutex::new(vec![]);
     std::thread::scope(|s| {
-        for _ in 0..48 {
+        for _ in 0..96 {
             s.spawn(|| {
                 loop {
                     let Some(ip) = targets.lock().unwrap().pop() else { break };
-                    if crate::net::connect(&ip.to_string(), 554, Duration::from_millis(500)).is_some() {
+                    if crate::net::connect(&ip.to_string(), 554, Duration::from_millis(1500)).is_some() {
                         hits.lock().unwrap().push(ip);
                     }
                 }
@@ -166,7 +202,7 @@ pub struct Client {
 
 impl Client {
     pub fn new(host: &str, port: u16, user: &str, pass: &str) -> Self {
-        let agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(6))).http_status_as_error(false).build().into();
+        let agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).http_status_as_error(false).build().into();
         let mut c = Self { agent, host: host.into(), port, user: user.into(), pass: pass.into(), skew: chrono::Duration::zero() };
         if let Some(t) = c.device_time() {
             c.skew = t - Utc::now();
@@ -208,12 +244,9 @@ impl Client {
             String::new()
         };
         let env = format!(r#"<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">{head}<s:Body>{body}</s:Body></s:Envelope>"#);
-        let mut r = self
-            .agent
-            .post(url)
-            .header("Content-Type", "application/soap+xml; charset=utf-8")
-            .send(env)
-            .map_err(|e| Fail::Other(e.to_string()))?;
+        let send = || self.agent.post(url).header("Content-Type", "application/soap+xml; charset=utf-8").send(&env);
+        // A lost answer on weak Wi-Fi deserves a second try. A refusal does not come through here.
+        let mut r = send().or_else(|_| send()).map_err(|e| Fail::Other(e.to_string()))?;
         let code = r.status().as_u16();
         let t = r.body_mut().read_to_string().map_err(|e| Fail::Other(e.to_string()))?;
         if code == 401 || t.contains("NotAuthorized") || t.contains("FailedAuthentication") {
@@ -240,7 +273,8 @@ fn escape(s: &str) -> String {
 
 /// Asks a device for its video addresses and abilities. A camera gives one entry;
 /// a recorder, or a camera with two lenses, gives one per picture source.
-pub fn describe(cam: &Camera) -> Result<Vec<Camera>, Fail> {
+/// Also says how many picture sources the device claims to have, when it does.
+pub fn describe(cam: &Camera) -> Result<(Vec<Camera>, Option<u32>), Fail> {
     let c = Client::new(&cam.host, cam.http_port, &cam.user, &cam.password);
     let caps = c.post(&c.device(), r#"<GetCapabilities xmlns="http://www.onvif.org/ver10/device/wsdl"><Category>All</Category></GetCapabilities>"#, true)?;
     let bad = |_| Fail::Other("the camera sent an answer WatchTower does not understand".into());
@@ -248,8 +282,13 @@ pub fn describe(cam: &Camera) -> Result<Vec<Camera>, Fail> {
     let service = |k: &str| d.descendants().find(|n| n.tag_name().name() == k).and_then(|n| text(n, "XAddr")).map(|u| c.fix(&u));
     let media = service("Media").unwrap_or_else(|| c.device().replace("device_service", "media_service"));
     let ptz = service("PTZ");
+    let sources = text(d.root(), "VideoSources").and_then(|t| t.parse().ok());
+    note(format!("Device answers. Picture sources: {}", sources.map_or("not said".into(), |n: u32| n.to_string())));
     let profiles = c.post(&media, r#"<GetProfiles xmlns="http://www.onvif.org/ver10/media/wsdl"/>"#, true)?;
     let list = parse_profiles(&profiles).ok_or(Fail::Other("the camera did not list its video streams".into()))?;
+    for p in &list {
+        note(format!("Stream {} of source '{}', {}x{}", p.token, p.source, p.width, p.height));
+    }
     let uri = |p: &Profile| -> Result<String, Fail> {
         let b = format!(
             r#"<GetStreamUri xmlns="http://www.onvif.org/ver10/media/wsdl"><StreamSetup><Stream xmlns="http://www.onvif.org/ver10/schema">RTP-Unicast</Stream><Transport xmlns="http://www.onvif.org/ver10/schema"><Protocol>RTSP</Protocol></Transport></StreamSetup><ProfileToken>{}</ProfileToken></GetStreamUri>"#,
@@ -273,7 +312,10 @@ pub fn describe(cam: &Camera) -> Result<Vec<Camera>, Fail> {
         let main_url = match uri(main) {
             Ok(u) => u,
             Err(Fail::Denied) => return Err(Fail::Denied),
-            Err(_) => continue,
+            Err(Fail::Other(e)) => {
+                note(format!("Stream {}: no address ({e})", main.token));
+                continue;
+            }
         };
         out.push(Camera {
             main_url,
@@ -285,7 +327,7 @@ pub fn describe(cam: &Camera) -> Result<Vec<Camera>, Fail> {
             ..cam.clone()
         });
     }
-    if out.is_empty() { Err(Fail::Other("the camera did not list its video streams".into())) } else { Ok(out) }
+    if out.is_empty() { Err(Fail::Other("the camera did not list its video streams".into())) } else { Ok((out, sources)) }
 }
 
 /// Streams that show the same picture belong together.
@@ -357,28 +399,46 @@ pub type Tried = (Camera, Result<Vec<u8>, String>);
 /// Works out how to talk to a camera or recorder, then proves it by fetching a picture from each source.
 pub fn setup(cam: &Camera) -> Result<Vec<Tried>, String> {
     use crate::stream::{DENIED, WRONG_ADDRESS};
+    *STEPS.lock().unwrap() = vec![];
     let mut why = None;
-    if let Ok(list) = describe(cam) {
-        let mut tried = pictures(list);
-        if let [(only, Ok(_))] = &tried[..]
-            && let Some(other) = second_lens(only)
-            && let Ok(png) = test_picture(&other)
-        {
-            tried.push((other, Ok(png)));
+    let reach = |port| (0..2).any(|_| crate::net::connect(&cam.host, port, Duration::from_secs(6)).is_some());
+    let listed = if reach(cam.http_port) { describe(cam) } else { Err(Fail::Other(format!("port {} does not answer", cam.http_port))) };
+    match listed {
+        Ok((list, sources)) => {
+            let mut tried = pictures(list);
+            if let [(only, Ok(_))] = &tried[..]
+                && sources != Some(1)
+                && let Some(other) = second_lens(only, sources)
+            {
+                let r = test_picture(&other);
+                // Say so when a lens the camera promised gives no picture.
+                if r.is_ok() || sources.is_some() {
+                    tried.push((other, r));
+                }
+            }
+            if tried.iter().any(|t| t.1.is_ok()) {
+                return Ok(tried);
+            }
+            why = tried.into_iter().find_map(|t| t.1.err());
+            if why.as_deref() == Some(DENIED) {
+                return Err(DENIED.into());
+            }
         }
-        if tried.iter().any(|t| t.1.is_ok()) {
-            return Ok(tried);
-        }
-        why = tried.into_iter().find_map(|t| t.1.err());
-        if why.as_deref() == Some(DENIED) {
-            return Err(DENIED.into());
-        }
+        // Recorders often have a separate login for this, so the video itself may still open.
+        Err(Fail::Denied) => note("The device refused this login for its list of streams (ONVIF)"),
+        Err(Fail::Other(e)) => note(format!("No list of streams (ONVIF): {e}")),
     }
     let at = |(main, sub): (&str, &str), n: u32| {
         let u = |p: &str| format!("rtsp://{}:554{}", cam.host, p.replace('N', &n.to_string()));
         Camera { main_url: u(main), sub_url: u(sub), ..cam.clone() }
     };
-    for (i, brand) in USUAL.into_iter().enumerate() {
+    let mut order = [0, 1, 2];
+    if let Some(b) = brand(&cam.host) {
+        order[..=b].rotate_right(1);
+        note(format!("Its answers look like {}", ["Uniview", "Hikvision or EZVIZ", "Dahua"][b]));
+    }
+    for i in order {
+        let brand = USUAL[i];
         let first = at(brand, 1);
         let r = test_picture(&first);
         match &r {
@@ -414,12 +474,42 @@ pub fn setup(cam: &Camera) -> Result<Vec<Tried>, String> {
     Err(why.unwrap_or_default())
 }
 
-/// Hikvision and EZVIZ cameras with two lenses may list only the first one.
-/// The second then answers on the next channel of the same address.
-fn second_lens(c: &Camera) -> Option<Camera> {
+/// Recognises the maker from how it refuses a visitor, without using the login.
+fn brand(host: &str) -> Option<usize> {
+    use std::io::{Read, Write};
+    use std::net::ToSocketAddrs;
+    let mut s = std::net::TcpStream::connect_timeout(&(host, 554).to_socket_addrs().ok()?.next()?, Duration::from_secs(6)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(8))).ok()?;
+    s.write_all(format!("DESCRIBE rtsp://{host}:554/Streaming/Channels/101 RTSP/1.0\r\nCSeq: 1\r\nAccept: application/sdp\r\n\r\n").as_bytes()).ok()?;
+    let mut b = [0u8; 2048];
+    let n = s.read(&mut b).ok()?;
+    maker(&String::from_utf8_lossy(&b[..n]))
+}
+
+fn maker(answer: &str) -> Option<usize> {
+    let has = |t: &str| answer.contains(t);
+    if has("ClientUnAuthorized") {
+        Some(0)
+    } else if has("Login to ") {
+        Some(2)
+    } else if has("Embedded Net D") || has("401 ") && has("WWW-Authenticate: Digest") && has("WWW-Authenticate: Basic") {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+/// Cameras with two lenses may list only the first one. The second then answers on the next
+/// channel of the same address. Uniview must have promised it: its single-lens cameras
+/// may answer there too, with the same picture.
+fn second_lens(c: &Camera, sources: Option<u32>) -> Option<Camera> {
+    let promised = sources.is_some_and(|n| n > 1);
     let next = |u: &str| {
         let u = u.split('?').next()?;
-        [("/Streaming/Channels/10", "/Streaming/Channels/20"), ("/ch1/", "/ch2/")].iter().find(|(a, _)| u.contains(a)).map(|(a, b)| u.replacen(a, b, 1))
+        [("/Streaming/Channels/10", "/Streaming/Channels/20", true), ("/ch1/", "/ch2/", true), ("/unicast/c1/", "/unicast/c2/", promised)]
+            .iter()
+            .find(|(a, _, ok)| *ok && u.contains(a))
+            .map(|(a, b, _)| u.replacen(a, b, 1))
     };
     Some(Camera { main_url: next(&c.main_url)?, sub_url: next(&c.sub_url).unwrap_or_default(), ptz: false, ..c.clone() })
 }
@@ -436,19 +526,49 @@ fn pictures(list: Vec<Camera>) -> Vec<Tried> {
     out
 }
 
-/// One small PNG from the camera.
+/// One small PNG from the camera. Tries twice when the network, not the login or address, was the problem.
 pub fn test_picture(cam: &Camera) -> Result<Vec<u8>, String> {
+    use crate::stream::{DENIED, WRONG_ADDRESS};
+    match picture_once(cam) {
+        Err(e) if e != DENIED && e != WRONG_ADDRESS && !e.contains("refused") => picture_once(cam),
+        r => r,
+    }
+}
+
+fn picture_once(cam: &Camera) -> Result<Vec<u8>, String> {
     let dir = crate::config::data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let out = dir.join(format!("test-{:x}.png", unique()));
+    let url = cam.main_auth();
     let mut cmd = crate::proc::ffmpeg();
-    cmd.args(crate::stream::input_args(&cam.main_auth()));
+    cmd.args(crate::stream::picture_args(&url));
     cmd.args(["-map", "0:v:0", "-frames:v", "1", "-vf", "scale=640:-2", "-update", "1", "-y"]).arg(&out);
-    let r = crate::recorder::finish(cmd, Duration::from_secs(12), &cam.password);
+    let t = Instant::now();
+    let r = crate::recorder::engine(cmd, Duration::from_secs(40), &cam.password);
     let png = std::fs::read(&out);
     let _ = std::fs::remove_file(&out);
-    r?;
+    let took = t.elapsed().as_secs_f32();
+    let plain = strip_login(&cam.main_url).0;
+    if let Err((e, lines)) = r {
+        note(format!("{plain}: {e} ({took:.1} s)"));
+        for l in lines.iter().rev().take(6).rev() {
+            note(format!("    {}", hide(l, cam)));
+        }
+        return Err(e);
+    }
+    note(format!("{plain}: {} ({took:.1} s)", if png.is_ok() { "picture received" } else { "connected, no picture" }));
     png.map_err(|_| "The camera connected but sent no picture".into())
+}
+
+/// Removes the login from a line of the video engine.
+fn hide(line: &str, cam: &Camera) -> String {
+    let mut l = line.to_string();
+    for p in [crate::config::encode(&cam.password), cam.password.clone()] {
+        if !p.is_empty() {
+            l = l.replace(&p, "***");
+        }
+    }
+    l
 }
 
 const PTZ_NS: &str = "http://www.onvif.org/ver20/ptz/wsdl";
@@ -511,12 +631,39 @@ mod tests {
     }
 
     #[test]
+    fn names_say_what_a_device_is() {
+        let x = |scopes: &str| format!("<a><Scopes>{scopes}</Scopes><XAddrs>http://10.0.0.5:80/onvif/device_service</XAddrs></a>").replace("~", "onvif://www.onvif.org/");
+        let name = |s: &str| parse_match(&x(s), "10.0.0.5".parse().unwrap()).unwrap().name;
+        assert_eq!(name("~VideoSourceNumber/2 ~hardware/AB-2 ~name/AB-2"), "AB-2 (2 lenses)");
+        assert_eq!(name("~VideoSourceNumber/1 ~hardware/AB-1 ~name/AB-1"), "AB-1");
+        assert_eq!(name("~hardware/DS-1%2FN ~name/Embedded%20Net%20DVR ~type/Network%20Video%20Storage"), "DS-1/N (recorder)");
+    }
+
+    #[test]
+    fn makers() {
+        assert_eq!(maker("RTSP/1.0 401 ClientUnAuthorized\r\nWWW-Authenticate: Digest realm=\"x\""), Some(0));
+        assert_eq!(maker("RTSP/1.0 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"Embedded Net DVR\""), Some(1));
+        assert_eq!(maker("RTSP/1.0 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"a\"\r\nWWW-Authenticate: Basic realm=\"a\""), Some(1));
+        assert_eq!(maker("RTSP/1.0 401 Unauthorized\r\nWWW-Authenticate: Digest realm=\"Login to 7A\""), Some(2));
+        assert_eq!(maker("RTSP/1.0 404 Not Found"), None);
+    }
+
+    #[test]
+    fn details_hide_the_login() {
+        let c = Camera { password: "p@ss#1".into(), ..Default::default() };
+        let l = hide("Error opening input file rtsp://admin:p%40ss%231@h/x p@ss#1", &c);
+        assert!(!l.contains("p%40ss") && !l.contains("p@ss"), "{l}");
+    }
+
+    #[test]
     fn second_lens_addresses() {
         let c = |m: &str, s: &str| Camera { main_url: m.into(), sub_url: s.into(), ..Default::default() };
-        let o = second_lens(&c("rtsp://h:554/Streaming/Channels/101?transportmode=unicast&profile=Profile_1", "rtsp://h:554/Streaming/Channels/102")).unwrap();
+        let o = second_lens(&c("rtsp://h:554/Streaming/Channels/101?transportmode=unicast&profile=Profile_1", "rtsp://h:554/Streaming/Channels/102"), None).unwrap();
         assert_eq!((o.main_url.as_str(), o.sub_url.as_str()), ("rtsp://h:554/Streaming/Channels/201", "rtsp://h:554/Streaming/Channels/202"));
-        assert_eq!(second_lens(&c("rtsp://h:554/h264/ch1/main/av_stream", "")).unwrap().main_url, "rtsp://h:554/h264/ch2/main/av_stream");
-        assert!(second_lens(&c("rtsp://h:554/unicast/c1/s0/live", "")).is_none());
+        assert_eq!(second_lens(&c("rtsp://h:554/h264/ch1/main/av_stream", ""), None).unwrap().main_url, "rtsp://h:554/h264/ch2/main/av_stream");
+        let u = c("rtsp://h:554/unicast/c1/s0/live", "rtsp://h:554/unicast/c1/s1/live");
+        assert!(second_lens(&u, None).is_none() && second_lens(&u, Some(1)).is_none());
+        assert_eq!(second_lens(&u, Some(2)).unwrap().sub_url, "rtsp://h:554/unicast/c2/s1/live");
     }
 
     #[test]

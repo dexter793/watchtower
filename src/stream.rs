@@ -91,15 +91,26 @@ impl Stream {
     }
 }
 
-const FIRST_FRAME: Duration = Duration::from_secs(20);
-const FROZEN: Duration = Duration::from_secs(8);
+// Generous on purpose: on busy Wi-Fi a camera may need several seconds for each answer.
+const FIRST_FRAME: Duration = Duration::from_secs(45);
+const FROZEN: Duration = Duration::from_secs(15);
 
 pub fn input_args(url: &str) -> Vec<String> {
     let mut v: Vec<String> = vec![];
     if url.starts_with("rtsp") {
-        v.extend(["-rtsp_transport", "tcp", "-timeout", "8000000"].map(String::from));
+        v.extend(["-rtsp_transport", "tcp", "-timeout", "15000000"].map(String::from));
     }
     v.extend(["-i".into(), url.into()]);
+    v
+}
+
+/// The same, but asks for the picture only: fewer questions to the camera and less data.
+pub fn picture_args(url: &str) -> Vec<String> {
+    let mut v: Vec<String> = vec![];
+    if url.starts_with("rtsp") {
+        v.extend(["-allowed_media_types", "video"].map(String::from));
+    }
+    v.extend(input_args(url));
     v
 }
 
@@ -123,7 +134,7 @@ fn supervise(spec: Spec, sh: Arc<Shared>, ctx: egui::Context) {
         }
         cmd.args(["-fflags", "nobuffer", "-flags", "low_delay", "-threads", "2"]);
         cmd.args(["-probesize", "1000000", "-analyzeduration", "2000000"]);
-        cmd.args(input_args(&spec.url)).args(["-map", "0:v:0", "-an", "-sn", "-dn"]);
+        cmd.args(picture_args(&spec.url)).args(["-map", "0:v:0", "-an", "-sn", "-dn"]);
         cmd.args(["-vf", &format!("scale=w='min({},iw)':h=-2:flags=fast_bilinear", spec.max_width)]);
         cmd.args(["-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-c:v", "ppm", "-f", "image2pipe", "pipe:1"]);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
