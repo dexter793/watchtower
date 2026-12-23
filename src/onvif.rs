@@ -1,0 +1,437 @@
+//! ONVIF: the common language of network cameras. Finding them, asking for their
+//! video addresses, and moving them.
+use crate::config::{split_host, strip_login, Camera};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use chrono::{DateTime, TimeZone, Utc};
+use roxmltree::{Document, Node};
+use sha1::{Digest, Sha1};
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Found {
+    pub ip: String,
+    pub http_port: u16,
+    pub name: String,
+}
+
+fn unique() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos());
+    h.finish()
+}
+
+fn local_ips() -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| !i.is_loopback())
+        .filter_map(|i| match i.addr {
+            if_addrs::IfAddr::V4(a) if a.ip.is_private() => Some((a.ip, a.netmask)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Looks for cameras on the local network: asks politely (ONVIF), and checks which
+/// neighbours have a video port open for cameras with ONVIF turned off.
+pub fn discover() -> Vec<Found> {
+    let ips = local_ips();
+    let scan = {
+        let ips = ips.clone();
+        std::thread::spawn(move || scan_video_port(&ips))
+    };
+    let threads: Vec<_> = ips.iter().map(|(ip, _)| *ip).map(|ip| std::thread::spawn(move || ask(ip))).collect();
+    let mut all: BTreeMap<Ipv4Addr, Found> = BTreeMap::new();
+    for f in threads.into_iter().flat_map(|t| t.join().unwrap_or_default()) {
+        if let Ok(ip) = f.ip.parse() {
+            all.insert(ip, f);
+        }
+    }
+    for ip in scan.join().unwrap_or_default() {
+        all.entry(ip).or_insert_with(|| Found { ip: ip.to_string(), http_port: 80, name: "Camera".into() });
+    }
+    all.into_values().collect()
+}
+
+fn ask(ip: Ipv4Addr) -> Vec<Found> {
+    let mut out: Vec<Found> = vec![];
+    let Ok(s) = UdpSocket::bind(SocketAddr::new(IpAddr::V4(ip), 0)) else { return out };
+    let _ = s.set_read_timeout(Some(Duration::from_millis(250)));
+    let t = Instant::now();
+    let mut sent = 0;
+    let mut buf = [0u8; 16384];
+    while t.elapsed() < Duration::from_millis(3500) {
+        if sent < 3 && t.elapsed() >= Duration::from_millis(sent * 700) {
+            sent += 1;
+            let id = unique();
+            let kind = if sent == 2 { "" } else { "<d:Types>dn:NetworkVideoTransmitter</d:Types>" };
+            let msg = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" xmlns:w="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" xmlns:dn="http://www.onvif.org/ver10/network/wsdl"><e:Header><w:MessageID>uuid:{:08x}-0000-4000-8000-{:012x}</w:MessageID><w:To e:mustUnderstand="true">urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To><w:Action e:mustUnderstand="true">http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action></e:Header><e:Body><d:Probe>{kind}</d:Probe></e:Body></e:Envelope>"#,
+                id as u32,
+                id & 0xffff_ffff_ffff
+            );
+            let _ = s.send_to(msg.as_bytes(), "239.255.255.250:3702");
+        }
+        if let Ok((n, from)) = s.recv_from(&mut buf)
+            && let Some(f) = parse_match(&String::from_utf8_lossy(&buf[..n]), from.ip())
+            && !out.iter().any(|x| x.ip == f.ip)
+        {
+            out.push(f);
+        }
+    }
+    out
+}
+
+fn parse_match(xml: &str, from: IpAddr) -> Option<Found> {
+    let d = Document::parse(xml).ok()?;
+    let addrs = text(d.root(), "XAddrs")?;
+    if !addrs.contains("onvif") {
+        return None; // printers and PCs answer this question too
+    }
+    // The sender is the camera; addresses inside the answer may be from another network.
+    let ip = from.to_string();
+    let port = addrs.split_whitespace().filter_map(split_http).find(|(h, _)| *h == ip).or_else(|| addrs.split_whitespace().find_map(split_http)).map_or(80, |x| x.1);
+    let scopes = text(d.root(), "Scopes").unwrap_or_default();
+    let scope = |k: &str| {
+        let pre = format!("onvif://www.onvif.org/{k}/");
+        scopes.split_whitespace().find_map(|s| s.strip_prefix(pre.as_str())).map(|s| s.replace("%20", " ").replace('_', " "))
+    };
+    let (name, hw) = (scope("name").unwrap_or_default(), scope("hardware").unwrap_or_default());
+    let name = match (name.is_empty(), hw.is_empty() || name.contains(&hw)) {
+        (true, true) => "Camera".into(),
+        (true, false) => hw,
+        (false, true) => name,
+        (false, false) => format!("{name} {hw}"),
+    };
+    Some(Found { ip, http_port: port, name })
+}
+
+fn split_http(u: &str) -> Option<(String, u16)> {
+    let rest = u.strip_prefix("http://")?.split('/').next()?;
+    match rest.rsplit_once(':') {
+        Some((h, p)) => Some((h.into(), p.parse().ok()?)),
+        None => Some((rest.into(), 80)),
+    }
+}
+
+fn scan_video_port(ips: &[(Ipv4Addr, Ipv4Addr)]) -> Vec<Ipv4Addr> {
+    let mut targets: Vec<Ipv4Addr> = vec![];
+    for (ip, mask) in ips {
+        // Only the nearest 254 addresses, even on larger networks.
+        let mask = u32::from(*mask) | 0xffff_ff00;
+        let base = u32::from(*ip) & mask;
+        targets.extend((1..=254u32).map(|i| base | i).filter(|a| a & mask == base && *a != u32::from(*ip)).map(Ipv4Addr::from));
+    }
+    targets.sort();
+    targets.dedup();
+    let targets = std::sync::Mutex::new(targets);
+    let hits = std::sync::Mutex::new(vec![]);
+    std::thread::scope(|s| {
+        for _ in 0..48 {
+            s.spawn(|| {
+                loop {
+                    let Some(ip) = targets.lock().unwrap().pop() else { break };
+                    if crate::net::connect(&ip.to_string(), 554, Duration::from_millis(500)).is_some() {
+                        hits.lock().unwrap().push(ip);
+                    }
+                }
+            });
+        }
+    });
+    hits.into_inner().unwrap()
+}
+
+fn text(n: Node, name: &str) -> Option<String> {
+    n.descendants().find(|x| x.tag_name().name() == name).and_then(|x| x.text()).map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Fail {
+    Denied,
+    Other(String),
+}
+
+pub struct Client {
+    agent: ureq::Agent,
+    host: String,
+    port: u16,
+    user: String,
+    pass: String,
+    /// Camera clock minus ours: logins are refused when clocks differ.
+    skew: chrono::Duration,
+}
+
+impl Client {
+    pub fn new(host: &str, port: u16, user: &str, pass: &str) -> Self {
+        let agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(6))).http_status_as_error(false).build().into();
+        let mut c = Self { agent, host: host.into(), port, user: user.into(), pass: pass.into(), skew: chrono::Duration::zero() };
+        if let Some(t) = c.device_time() {
+            c.skew = t - Utc::now();
+        }
+        c
+    }
+
+    fn device(&self) -> String {
+        format!("http://{}:{}/onvif/device_service", self.host, self.port)
+    }
+
+    /// Cameras sometimes report an address from another network: keep the path, use the host that works.
+    fn fix(&self, u: &str) -> String {
+        match u.split_once("://").and_then(|(_, r)| r.split_once('/')) {
+            Some((_, path)) => format!("http://{}:{}/{path}", self.host, self.port),
+            None => u.into(),
+        }
+    }
+
+    fn device_time(&self) -> Option<DateTime<Utc>> {
+        let x = self.post(&self.device(), r#"<GetSystemDateAndTime xmlns="http://www.onvif.org/ver10/device/wsdl"/>"#, false).ok()?;
+        let d = Document::parse(&x).ok()?;
+        let u = d.descendants().find(|n| n.tag_name().name() == "UTCDateTime")?;
+        let g = |k: &str| text(u, k)?.parse::<u32>().ok();
+        Utc.with_ymd_and_hms(g("Year")? as i32, g("Month")?, g("Day")?, g("Hour")?, g("Minute")?, g("Second")?).single()
+    }
+
+    fn post(&self, url: &str, body: &str, login: bool) -> Result<String, Fail> {
+        let head = if login && !self.user.is_empty() {
+            let nonce = unique().to_le_bytes().into_iter().chain(unique().to_le_bytes()).collect::<Vec<u8>>();
+            let created = (Utc::now() + self.skew).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            let digest = password_digest(&nonce, &created, &self.pass);
+            format!(
+                r#"<s:Header><Security s:mustUnderstand="1" xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd"><UsernameToken><Username>{}</Username><Password Type="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-username-token-profile-1.0#PasswordDigest">{digest}</Password><Nonce EncodingType="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary">{}</Nonce><Created xmlns="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">{created}</Created></UsernameToken></Security></s:Header>"#,
+                escape(&self.user),
+                B64.encode(&nonce)
+            )
+        } else {
+            String::new()
+        };
+        let env = format!(r#"<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">{head}<s:Body>{body}</s:Body></s:Envelope>"#);
+        let mut r = self
+            .agent
+            .post(url)
+            .header("Content-Type", "application/soap+xml; charset=utf-8")
+            .send(env)
+            .map_err(|e| Fail::Other(e.to_string()))?;
+        let code = r.status().as_u16();
+        let t = r.body_mut().read_to_string().map_err(|e| Fail::Other(e.to_string()))?;
+        if code == 401 || t.contains("NotAuthorized") || t.contains("FailedAuthentication") {
+            return Err(Fail::Denied);
+        }
+        if code >= 400 {
+            return Err(Fail::Other(format!("the camera answered with error {code}")));
+        }
+        Ok(t)
+    }
+}
+
+fn password_digest(nonce: &[u8], created: &str, pass: &str) -> String {
+    let mut h = Sha1::new();
+    h.update(nonce);
+    h.update(created.as_bytes());
+    h.update(pass.as_bytes());
+    B64.encode(h.finalize())
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// Fills in a camera's video addresses and abilities.
+pub fn describe(cam: &mut Camera) -> Result<(), Fail> {
+    let c = Client::new(&cam.host, cam.http_port, &cam.user, &cam.password);
+    let caps = c.post(&c.device(), r#"<GetCapabilities xmlns="http://www.onvif.org/ver10/device/wsdl"><Category>All</Category></GetCapabilities>"#, true)?;
+    let bad = |_| Fail::Other("the camera sent an answer WatchTower does not understand".into());
+    let d = Document::parse(&caps).map_err(bad)?;
+    let service = |k: &str| d.descendants().find(|n| n.tag_name().name() == k).and_then(|n| text(n, "XAddr")).map(|u| c.fix(&u));
+    let media = service("Media").unwrap_or_else(|| c.device().replace("device_service", "media_service"));
+    let ptz = service("PTZ");
+    let profiles = c.post(&media, r#"<GetProfiles xmlns="http://www.onvif.org/ver10/media/wsdl"/>"#, true)?;
+    let list = parse_profiles(&profiles).ok_or(Fail::Other("the camera did not list its video streams".into()))?;
+    let (main, sub) = pick(&list).ok_or(Fail::Other("the camera did not list its video streams".into()))?;
+    let uri = |p: &Profile| -> Result<String, Fail> {
+        let b = format!(
+            r#"<GetStreamUri xmlns="http://www.onvif.org/ver10/media/wsdl"><StreamSetup><Stream xmlns="http://www.onvif.org/ver10/schema">RTP-Unicast</Stream><Transport xmlns="http://www.onvif.org/ver10/schema"><Protocol>RTSP</Protocol></Transport></StreamSetup><ProfileToken>{}</ProfileToken></GetStreamUri>"#,
+            escape(&p.token)
+        );
+        let x = c.post(&media, &b, true)?;
+        let d = Document::parse(&x).map_err(bad)?;
+        let u = text(d.root(), "Uri").ok_or(Fail::Other("the camera gave no video address".into()))?;
+        Ok(rehost(&u, &cam.host))
+    };
+    let main_url = uri(main)?;
+    let sub_url = sub.map(&uri).transpose()?.unwrap_or_default();
+    if let Ok(info) = c.post(&c.device(), r#"<GetDeviceInformation xmlns="http://www.onvif.org/ver10/device/wsdl"/>"#, true)
+        && let Ok(d) = Document::parse(&info)
+    {
+        cam.model = [text(d.root(), "Manufacturer"), text(d.root(), "Model")].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    }
+    cam.main_url = main_url;
+    cam.sub_url = sub_url;
+    cam.profile = main.token.clone();
+    cam.ptz = ptz.is_some() && main.ptz;
+    cam.ptz_url = ptz.unwrap_or_default();
+    Ok(())
+}
+
+fn rehost(url: &str, host: &str) -> String {
+    let (clean, _) = strip_login(url);
+    let Some((_, port)) = split_host(&clean) else { return clean };
+    let path = clean.split_once("://").and_then(|(_, r)| r.find('/').map(|i| r[i..].to_string())).unwrap_or_default();
+    format!("rtsp://{host}:{port}{path}")
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Profile {
+    token: String,
+    width: u32,
+    height: u32,
+    ptz: bool,
+}
+
+fn parse_profiles(xml: &str) -> Option<Vec<Profile>> {
+    let d = Document::parse(xml).ok()?;
+    Some(
+        d.descendants()
+            .filter(|n| n.tag_name().name() == "Profiles")
+            .filter_map(|p| {
+                let enc = p.descendants().find(|n| n.tag_name().name() == "VideoEncoderConfiguration")?;
+                let n = |k| text(enc, k).and_then(|t| t.parse().ok()).unwrap_or(0);
+                Some(Profile {
+                    token: p.attribute("token")?.into(),
+                    width: n("Width"),
+                    height: n("Height"),
+                    ptz: p.descendants().any(|n| n.tag_name().name() == "PTZConfiguration"),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Largest picture for full screen, and a small one (near 704x576) for the grid.
+fn pick(list: &[Profile]) -> Option<(&Profile, Option<&Profile>)> {
+    let area = |p: &Profile| (p.width * p.height).max(1) as f32;
+    let main = list.iter().rev().max_by(|a, b| area(a).total_cmp(&area(b)))?;
+    let far = |p: &Profile| (area(p) / (704.0 * 576.0)).ln().abs();
+    let sub = list.iter().filter(|p| p.token != main.token && area(p) < area(main)).min_by(|a, b| far(a).total_cmp(&far(b)));
+    Some((main, sub))
+}
+
+/// Usual (full, small) video addresses by brand, for cameras with ONVIF switched off.
+const USUAL: [(&str, &str); 3] = [
+    ("/unicast/c1/s0/live", "/unicast/c1/s1/live"),                                             // Uniview, Uniarch
+    ("/Streaming/Channels/101", "/Streaming/Channels/102"),                                     // Hikvision, EZVIZ
+    ("/cam/realmonitor?channel=1&subtype=0", "/cam/realmonitor?channel=1&subtype=1"), // Dahua, Imou
+];
+
+/// Works out how to talk to a camera, then proves it by fetching one picture.
+pub fn setup(cam: &mut Camera) -> Result<Vec<u8>, String> {
+    let why = match describe(cam) {
+        Ok(()) => match test_picture(cam) {
+            Err(e) if e != crate::stream::DENIED => e,
+            r => return r,
+        },
+        Err(_) => String::new(),
+    };
+    let mut first = None;
+    for (main, sub) in USUAL {
+        cam.main_url = format!("rtsp://{}:554{main}", cam.host);
+        cam.sub_url = format!("rtsp://{}:554{sub}", cam.host);
+        match test_picture(cam) {
+            Ok(p) => return Ok(p),
+            // A refused login or a silent camera will not improve with another address,
+            // and more wrong logins would lock the account.
+            Err(e) if e == crate::stream::DENIED || e.contains("not answering") || e.contains("refused") => {
+                first = Some(e);
+                break;
+            }
+            Err(e) => first = first.or(Some(e)),
+        }
+    }
+    (cam.main_url, cam.sub_url) = Default::default();
+    Err(if why.is_empty() { first.unwrap_or_default() } else { why })
+}
+
+/// One small PNG from the camera.
+pub fn test_picture(cam: &Camera) -> Result<Vec<u8>, String> {
+    let dir = crate::config::data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let out = dir.join(format!("test-{:x}.png", unique()));
+    let mut cmd = crate::proc::ffmpeg();
+    cmd.args(crate::stream::input_args(&cam.main_auth()));
+    cmd.args(["-map", "0:v:0", "-frames:v", "1", "-vf", "scale=640:-2", "-update", "1", "-y"]).arg(&out);
+    let r = crate::recorder::finish(cmd, Duration::from_secs(20), &cam.password);
+    let png = std::fs::read(&out);
+    let _ = std::fs::remove_file(&out);
+    r?;
+    png.map_err(|_| "The camera connected but sent no picture".into())
+}
+
+const PTZ_NS: &str = "http://www.onvif.org/ver20/ptz/wsdl";
+
+#[derive(Clone, Debug)]
+pub enum Move {
+    Go { x: f32, y: f32, zoom: f32 },
+    Stop,
+    Preset(String),
+}
+
+pub fn control(cam: &Camera, m: &Move) -> Result<(), Fail> {
+    let c = Client::new(&cam.host, cam.http_port, &cam.user, &cam.password);
+    let p = escape(&cam.profile);
+    let body = match m {
+        Move::Go { x, y, zoom } => format!(
+            r#"<ContinuousMove xmlns="{PTZ_NS}"><ProfileToken>{p}</ProfileToken><Velocity><PanTilt xmlns="http://www.onvif.org/ver10/schema" x="{x:.2}" y="{y:.2}"/><Zoom xmlns="http://www.onvif.org/ver10/schema" x="{zoom:.2}"/></Velocity></ContinuousMove>"#
+        ),
+        Move::Stop => format!(r#"<Stop xmlns="{PTZ_NS}"><ProfileToken>{p}</ProfileToken><PanTilt>true</PanTilt><Zoom>true</Zoom></Stop>"#),
+        Move::Preset(t) => format!(r#"<GotoPreset xmlns="{PTZ_NS}"><ProfileToken>{p}</ProfileToken><PresetToken>{}</PresetToken></GotoPreset>"#, escape(t)),
+    };
+    c.post(&cam.ptz_url, &body, true).map(|_| ())
+}
+
+pub fn presets(cam: &Camera) -> Vec<(String, String)> {
+    let c = Client::new(&cam.host, cam.http_port, &cam.user, &cam.password);
+    let b = format!(r#"<GetPresets xmlns="{PTZ_NS}"><ProfileToken>{}</ProfileToken></GetPresets>"#, escape(&cam.profile));
+    let Ok(x) = c.post(&cam.ptz_url, &b, true) else { return vec![] };
+    let Ok(d) = Document::parse(&x) else { return vec![] };
+    d.descendants()
+        .filter(|n| n.tag_name().name() == "Preset")
+        .filter_map(|n| {
+            let t = n.attribute("token")?.to_string();
+            Some((t.clone(), text(n, "Name").unwrap_or(format!("Position {t}"))))
+        })
+        .take(24)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn digest_matches_the_onvif_guide() {
+        // Example values from the ONVIF Application Programmer's Guide.
+        let nonce = B64.decode("LKqI6G/AikKCQrN0zqZFlg==").unwrap();
+        assert_eq!(password_digest(&nonce, "2010-09-16T07:50:45Z", "userpassword"), "tuOSpGlFlIXsozq4HFNeeGeFLEI=");
+    }
+
+    #[test]
+    fn picks_full_and_grid_streams() {
+        let x = r#"<a xmlns:t="u"><t:Profiles token="m"><t:VideoEncoderConfiguration><t:Width>2560</t:Width><t:Height>1440</t:Height></t:VideoEncoderConfiguration><t:PTZConfiguration/></t:Profiles>
+        <t:Profiles token="s"><t:VideoEncoderConfiguration><t:Width>720</t:Width><t:Height>576</t:Height></t:VideoEncoderConfiguration></t:Profiles>
+        <t:Profiles token="x"><t:VideoEncoderConfiguration><t:Width>352</t:Width><t:Height>288</t:Height></t:VideoEncoderConfiguration></t:Profiles></a>"#;
+        let l = parse_profiles(x).unwrap();
+        let (m, s) = pick(&l).unwrap();
+        assert_eq!((m.token.as_str(), m.ptz, s.unwrap().token.as_str()), ("m", true, "s"));
+        assert_eq!(rehost("rtsp://a:b@192.168.1.13/unicast/c1/s0/live?x", "10.0.0.9"), "rtsp://10.0.0.9:554/unicast/c1/s0/live?x");
+    }
+
+    #[test]
+    fn reads_discovery_answers() {
+        let x = r#"<E><XAddrs>http://192.168.1.20:8000/onvif/device_service</XAddrs><Scopes>onvif://www.onvif.org/name/UNV onvif://www.onvif.org/hardware/IPC-B1</Scopes></E>"#;
+        let f = parse_match(x, "192.168.1.20".parse().unwrap()).unwrap();
+        assert_eq!(f, Found { ip: "192.168.1.20".into(), http_port: 8000, name: "UNV IPC-B1".into() });
+        assert!(parse_match("<E><XAddrs>http://192.168.1.9:80/wsd</XAddrs></E>", "192.168.1.9".parse().unwrap()).is_none());
+    }
+}

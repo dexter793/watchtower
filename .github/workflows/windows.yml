@@ -1,0 +1,79 @@
+name: Windows
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  MEDIAMTX_VERSION: v1.23.0
+
+jobs:
+  # The two jobs do not depend on each other's files, so they run side by side.
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Get the video engine and the simulated camera server
+        shell: bash
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: installer/get-ffmpeg.sh && gh release download "$MEDIAMTX_VERSION" -R bluenviron/mediamtx -p "mediamtx_*_windows_amd64.zip" -O mtx.zip && 7z x -y mtx.zip -omtx > /dev/null
+      - name: Tests on Windows with four simulated cameras
+        shell: bash
+        run: FFMPEG="$PWD/ffmpeg/ffmpeg.exe" MEDIAMTX="$PWD/mtx/mediamtx.exe" tests/run.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: test-logs, path: target/*.log }
+
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Get the video engine
+        shell: bash
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: installer/get-ffmpeg.sh
+      - name: Build
+        run: cargo build --release
+      - name: Make the installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/WatchTower | Out-Null
+          Copy-Item target/release/watchtower.exe dist/WatchTower/WatchTower.exe
+          Copy-Item ffmpeg/* dist/WatchTower/
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          & $iscc "/DVersion=$version" installer/watchtower.iss
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Install it, run it with simulated cameras, take pictures
+        shell: pwsh
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: installer/check.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: windows-pictures, path: pictures }
+      - uses: actions/upload-artifact@v4
+        with: { name: WatchTower-Setup, path: dist/WatchTower-Setup.exe, retention-days: 7 }
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, package]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: WatchTower-Setup }
+      - name: Publish
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh release create "$GITHUB_REF_NAME" WatchTower-Setup.exe -R "$GITHUB_REPOSITORY" --title "WatchTower ${GITHUB_REF_NAME#v}" --notes "Download **WatchTower-Setup.exe** below and open it. Windows may say it does not know the publisher: choose **More info**, then **Run anyway**."

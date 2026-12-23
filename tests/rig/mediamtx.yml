@@ -1,0 +1,25 @@
+# Pretends to be four Uniview cameras. Used only by the tests.
+logLevel: warn
+api: false
+metrics: false
+pprof: false
+playback: false
+rtmp: false
+hls: false
+webrtc: false
+srt: false
+moq: false
+rtsp: true
+rtspTransports: [tcp]
+rtspAddress: 127.0.0.1:8654
+authInternalUsers:
+  - user: testcam
+    pass: "t3st@p#ss"
+    ips: []
+    permissions: [{ action: read, path: }]
+  - user: any
+    pass:
+    ips: ["127.0.0.1", "::1"]
+    permissions: [{ action: publish, path: }]
+paths:
+  all_others:

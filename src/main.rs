@@ -1,0 +1,40 @@
+// No console window on Windows release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod audio;
+mod config;
+mod dialog;
+#[cfg(test)]
+mod e2e;
+mod events;
+mod live;
+mod motion;
+mod net;
+mod onvif;
+mod pages;
+mod player;
+mod proc;
+mod recorder;
+mod recordings;
+mod stream;
+mod theme;
+
+fn main() -> eframe::Result {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("WatchTower")
+        .with_app_id("WatchTower")
+        .with_icon(icon)
+        .with_inner_size([1280.0, 800.0])
+        .with_min_inner_size([900.0, 600.0]);
+    // For automated screenshots: WATCHTOWER_POS=x,y places the window.
+    if let Some((x, y)) = std::env::var("WATCHTOWER_POS").ok().and_then(|v| {
+        let (a, b) = v.split_once(',')?;
+        Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?))
+    }) {
+        viewport = viewport.with_position([x, y]).with_active(false);
+    }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    eframe::run_native("WatchTower", options, Box::new(|cc| Ok(Box::new(app::App::new(cc.egui_ctx.clone())))))
+}
