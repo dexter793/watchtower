@@ -69,8 +69,11 @@ fn wrong_password_is_tried_once() {
 #[test]
 fn onvif_setup_and_movement() {
     if !on() { return }
-    let mut c = Camera { main_url: String::new(), sub_url: String::new(), http_port: port() + 1, ..cam(1) };
-    let png = onvif::setup(&mut c).unwrap();
+    let ask = Camera { main_url: String::new(), sub_url: String::new(), http_port: port() + 1, ..cam(1) };
+    let mut found = onvif::setup(&ask).unwrap();
+    assert_eq!(found.len(), 1);
+    let (mut c, png) = found.remove(0);
+    let png = png.unwrap();
     assert!(png.starts_with(b"\x89PNG"));
     assert!(c.main_url.ends_with("/cam1/unicast/c1/s0/live") && c.sub_url.ends_with("/s1/live"), "{c:?}");
     assert!(c.ptz && c.model == "TEST IPC-1");
@@ -79,7 +82,33 @@ fn onvif_setup_and_movement() {
     onvif::control(&c, &onvif::Move::Stop).unwrap();
     assert_eq!(get("/moves"), "ContinuousMove,Stop");
     c.password = "nope".into();
-    assert_eq!(onvif::describe(&mut c), Err(onvif::Fail::Denied));
+    assert_eq!(onvif::describe(&c), Err(onvif::Fail::Denied));
+}
+
+/// A recorder whose first channel is empty, with cameras on the other three.
+#[test]
+fn recorder_gives_every_camera() {
+    if !on() { return }
+    let ask = Camera { main_url: String::new(), sub_url: String::new(), http_port: port() + 2, ..cam(1) };
+    let found = onvif::setup(&ask).unwrap();
+    assert_eq!(found.iter().map(|f| f.1.is_ok()).collect::<Vec<_>>(), [false, true, true, true]);
+    for (n, (c, _)) in found.iter().enumerate().skip(1) {
+        let n = n + 1;
+        assert!(c.main_url.contains(&format!("/cam{n}/")) && c.main_url.ends_with("/s0/live"), "{}", c.main_url);
+        assert!(c.sub_url.contains(&format!("/cam{n}/")) && c.sub_url.ends_with("/s1/live"), "{}", c.sub_url);
+    }
+}
+
+/// A camera with two lenses that only mentions the first.
+#[test]
+fn finds_the_second_lens() {
+    if !on() { return }
+    let ask = Camera { main_url: String::new(), sub_url: String::new(), http_port: port() + 3, ..cam(1) };
+    let found = onvif::setup(&ask).unwrap();
+    assert!(found.iter().all(|f| f.1.is_ok()));
+    let end = |u: &str| u.rsplit('/').next().unwrap().split('?').next().unwrap().to_string();
+    let paths: Vec<_> = found.iter().map(|f| (end(&f.0.main_url), end(&f.0.sub_url))).collect();
+    assert_eq!(paths, [("101".into(), "102".into()), ("201".into(), "202".into())]);
 }
 
 #[test]
@@ -247,13 +276,28 @@ fn clicks_through_the_interface() {
     let saved = Config::load();
     assert_eq!((saved.cameras[3].name.as_str(), saved.cameras[3].password.as_str()), ("Back office", "t3st@p#ss"));
 
+    // A camera with two lenses: both are added in one go.
+    click(&mut h, "Add camera");
+    until(&mut h, "search to finish", 30, |a| a.dialog.as_ref().is_some_and(|d| !d.searching));
+    fill(&mut h, "Camera address", "127.0.0.1");
+    fill(&mut h, "User name", "testcam");
+    fill(&mut h, "Password", "t3st@p#ss");
+    let web = port() + 3;
+    h.state_mut().as_mut().unwrap().dialog.as_mut().unwrap().cam.http_port = web;
+    click(&mut h, "Connect");
+    until(&mut h, "both lenses", 40, |a| a.dialog.as_ref().is_some_and(|d| d.sources.len() == 2));
+    click(&mut h, "Add 2 cameras");
+    until(&mut h, "both lenses online", 20, |a| a.dialog.is_none() && a.cams.len() == 6 && a.cams[4..].iter().all(|c| c.online()));
+    let ids: std::collections::BTreeSet<_> = h.state().as_ref().unwrap().cfg.cameras.iter().map(|c| c.id).collect();
+    assert_eq!(ids.len(), 6);
+
     // Removing asks first.
     h.run_steps(6);
     h.get_all_by_label("Remove camera").nth(1).unwrap().click();
     h.run_steps(8);
-    assert_eq!(h.state().as_ref().unwrap().cams.len(), 4);
+    assert_eq!(h.state().as_ref().unwrap().cams.len(), 6);
     h.get_all_by_label("Remove camera").last().unwrap().click();
-    until(&mut h, "removal", 5, |a| a.cams.len() == 3 && a.cfg.cameras.iter().all(|c| c.id != 2));
+    until(&mut h, "removal", 5, |a| a.cams.len() == 5 && a.cfg.cameras.iter().all(|c| c.id != 2));
 
     // A setting is saved straight away.
     click(&mut h, "Settings");

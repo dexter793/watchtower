@@ -27,7 +27,8 @@ pub enum Page {
 pub enum Msg {
     Say(String, bool),
     Found(Vec<onvif::Found>),
-    Tested(Box<Camera>, Result<Vec<u8>, String>),
+    /// Address asked, and what was found there.
+    Tested(String, Result<Vec<onvif::Tried>, String>),
     Presets(u64, Vec<(String, String)>),
     Used(u64, usize),
     Folder(bool, PathBuf),
@@ -378,9 +379,10 @@ impl App {
                         d.found = f;
                     }
                 }
-                Msg::Tested(c, r) => {
+                Msg::Tested(host, r) => {
+                    let have: Vec<String> = self.cfg.cameras.iter().map(|c| c.main_url.clone()).collect();
                     if let Some(d) = &mut self.dialog {
-                        d.tested(*c, r, ctx);
+                        d.tested(host, r, &have, ctx);
                     }
                 }
                 Msg::Presets(id, p) => self.presets = Some((id, p)),

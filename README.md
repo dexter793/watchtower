@@ -15,6 +15,8 @@ To update, download the newer setup file and open it. Cameras, settings and reco
 2. Pick a camera, type its user name and password, and choose **Connect**.
 3. When its picture appears, give it a name and choose **Add camera**.
 
+Cameras with two lenses and recorders (NVR or DVR) work too: connect once and WatchTower lists all its cameras to add together.
+
 EZVIZ cameras: the user name is `admin` and the password is the verification code on the camera's label. RTSP may need to be turned on in the EZVIZ app.
 
 ## What it does

@@ -6,7 +6,23 @@ use crate::{onvif, stream};
 use egui::{vec2, Sense, TextureHandle};
 use egui_phosphor::regular as ph;
 
+/// One camera of a recorder.
+pub struct Source {
+    pub cam: Camera,
+    pub on: bool,
+    problem: Option<String>,
+    tex: Option<TextureHandle>,
+}
+
+fn texture(ctx: &egui::Context, name: String, png: &[u8]) -> Option<TextureHandle> {
+    let i = image::load_from_memory(png).ok()?.to_rgb8();
+    let size = [i.width() as usize, i.height() as usize];
+    Some(ctx.load_texture(name, egui::ColorImage::from_rgb(size, &i), Default::default()))
+}
+
 pub struct CameraDialog {
+    /// Filled when the address turned out to be a recorder.
+    pub sources: Vec<Source>,
     pub cam: Camera,
     pub found: Vec<onvif::Found>,
     pub searching: bool,
@@ -24,34 +40,68 @@ fn key(c: &Camera) -> (String, String, String, String, String) {
 
 impl CameraDialog {
     pub fn add() -> Self {
-        Self { cam: Camera::default(), found: vec![], searching: false, testing: false, error: None, preview: None, focus_name: false, proven: None }
+        Self { sources: vec![], cam: Camera::default(), found: vec![], searching: false, testing: false, error: None, preview: None, focus_name: false, proven: None }
     }
     pub fn edit(c: &Camera) -> Self {
         Self { cam: c.clone(), proven: Some(key(c)), ..Self::add() }
     }
-    pub fn tested(&mut self, c: Camera, r: Result<Vec<u8>, String>, ctx: &egui::Context) {
+    pub fn tested(&mut self, host: String, r: Result<Vec<onvif::Tried>, String>, have: &[String], ctx: &egui::Context) {
         self.testing = false;
-        if c.host != self.cam.host {
+        if host != self.cam.host {
             return; // the person moved on to another camera
         }
         match r {
-            Ok(png) => {
+            Ok(list) if list.len() > 1 && self.cam.id == 0 => {
+                self.error = None;
+                self.sources = list
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (mut cam, r))| {
+                        cam.name = format!("Camera {}", i + 1);
+                        let tex = r.as_ref().ok().and_then(|png| texture(ctx, format!("source-{i}"), png));
+                        let problem = if have.contains(&cam.main_url) { Some("Already added".into()) } else { r.err().map(|e| format!("No picture. {e}")) };
+                        Source { cam, on: problem.is_none(), problem, tex }
+                    })
+                    .collect();
+            }
+            // Changing one camera of a recorder keeps its own addresses.
+            Ok(list) => {
+                let Some((c, r)) = list.into_iter().find(|t| t.1.is_ok()) else { return };
                 let name = std::mem::take(&mut self.cam.name);
                 self.cam = c;
                 self.cam.name = name;
                 self.proven = Some(key(&self.cam));
                 self.error = None;
                 self.focus_name = true;
-                self.preview = image::load_from_memory(&png).ok().map(|i| {
-                    let i = i.to_rgb8();
-                    let size = [i.width() as usize, i.height() as usize];
-                    ctx.load_texture("preview", egui::ColorImage::from_rgb(size, &i), Default::default())
-                });
+                self.preview = r.ok().and_then(|png| texture(ctx, "preview".into(), &png));
             }
             Err(e) => {
                 self.proven = None;
                 self.error = Some(e);
             }
+        }
+    }
+
+    fn list_sources(&mut self, ui: &mut egui::Ui) {
+        ui.label(dim(format!("{} cameras share this address. Choose the ones to add and name them.", self.sources.len())));
+        for s in &mut self.sources {
+            egui::Frame::new().fill(RAISED).corner_radius(8).inner_margin(10).show(ui, |ui| {
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), 63.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_min_size(vec2(ui.available_width(), 63.0));
+                    if s.problem.is_none() {
+                        toggle(ui, &mut s.on, &format!("Add {}", s.cam.name));
+                    }
+                    let (rect, _) = ui.allocate_exact_size(vec2(112.0, 63.0), Sense::hover());
+                    ui.painter().rect_filled(rect, 6.0, egui::Color32::BLACK);
+                    if let Some(t) = &s.tex {
+                        crate::app::picture(ui, rect, t, true, (1.0, vec2(0.5, 0.5)), egui::Color32::WHITE);
+                    }
+                    match &s.problem {
+                        Some(p) => ui.add(egui::Label::new(dim(format!("{}: {p}", s.cam.name))).wrap()),
+                        None => ui.add(egui::TextEdit::singleline(&mut s.cam.name).margin(vec2(10.0, 8.0)).desired_width(f32::INFINITY)),
+                    };
+                });
+            });
         }
     }
 }
@@ -67,6 +117,9 @@ impl App {
             ui.heading(if new { "Add a camera" } else { "Camera settings" });
             egui::ScrollArea::vertical().max_height(ctx.content_rect().height() - 230.0).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 12.0;
+                if !d.sources.is_empty() {
+                    return d.list_sources(ui);
+                }
                 // Once connected, the list makes room for the name and recording choices.
                 if new && d.proven.is_none() {
                     ui.horizontal(|ui| {
@@ -89,9 +142,9 @@ impl App {
                     for f in d.found.clone() {
                         let sel = d.cam.host == f.ip;
                         let added = known.contains(&f.ip);
-                        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width() - 6.0, 42.0), if added { Sense::hover() } else { Sense::click() });
-                        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, !added, sel, format!("{} {}", f.name, f.ip)));
-                        ui.painter().rect_filled(rect, 7.0, if sel || r.hovered() && !added { HOVER } else { RAISED });
+                        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width() - 6.0, 42.0), Sense::click());
+                        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, sel, format!("{} {}", f.name, f.ip)));
+                        ui.painter().rect_filled(rect, 7.0, if sel || r.hovered() { HOVER } else { RAISED });
                         if sel {
                             ui.painter().rect_stroke(rect, 7.0, (1.5, ACCENT), egui::StrokeKind::Inside);
                         }
@@ -165,7 +218,11 @@ impl App {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let ok = d.proven.as_ref() == Some(&key(&d.cam));
-                if d.testing {
+                let picked = d.sources.iter().filter(|s| s.on).count();
+                if !d.sources.is_empty() {
+                    let label = if picked == 1 { "Add 1 camera".into() } else { format!("Add {picked} cameras") };
+                    save = ui.add_enabled_ui(picked > 0, |ui| button(ui, "", &label, Look::Primary)).inner.clicked();
+                } else if d.testing {
                     ui.spinner();
                     ui.label(dim("Connecting to the camera"));
                 } else if ok {
@@ -200,13 +257,19 @@ impl App {
             if d.cam.host.is_empty() {
                 d.cam.host = d.cam.stream_addr().map(|a| a.0).unwrap_or_default();
             }
-            let (mut c, tx, ctx) = (d.cam.clone(), self.tx.clone(), ctx.clone());
+            let (c, tx, ctx) = (d.cam.clone(), self.tx.clone(), ctx.clone());
             std::thread::spawn(move || {
-                let r = if c.main_url.is_empty() { onvif::setup(&mut c) } else { onvif::test_picture(&c) };
+                let r = if c.main_url.is_empty() { onvif::setup(&c) } else { onvif::test_picture(&c).map(|p| vec![(c.clone(), Ok(p))]) };
                 let r = r.map_err(|e| if e == stream::DENIED { format!("{e}. After several wrong tries the camera may lock itself for a while.") } else { e });
-                let _ = tx.send(Msg::Tested(Box::new(c), r));
+                let _ = tx.send(Msg::Tested(c.host, r));
                 ctx.request_repaint();
             });
+        }
+        if save && !d.sources.is_empty() {
+            for s in d.sources.into_iter().filter(|s| s.on) {
+                self.store(s.cam, ctx);
+            }
+            return;
         }
         if save {
             if d.cam.name.trim().is_empty() {

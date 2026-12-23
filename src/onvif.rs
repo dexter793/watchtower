@@ -238,8 +238,9 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
-/// Fills in a camera's video addresses and abilities.
-pub fn describe(cam: &mut Camera) -> Result<(), Fail> {
+/// Asks a device for its video addresses and abilities. A camera gives one entry;
+/// a recorder, or a camera with two lenses, gives one per picture source.
+pub fn describe(cam: &Camera) -> Result<Vec<Camera>, Fail> {
     let c = Client::new(&cam.host, cam.http_port, &cam.user, &cam.password);
     let caps = c.post(&c.device(), r#"<GetCapabilities xmlns="http://www.onvif.org/ver10/device/wsdl"><Category>All</Category></GetCapabilities>"#, true)?;
     let bad = |_| Fail::Other("the camera sent an answer WatchTower does not understand".into());
@@ -249,7 +250,6 @@ pub fn describe(cam: &mut Camera) -> Result<(), Fail> {
     let ptz = service("PTZ");
     let profiles = c.post(&media, r#"<GetProfiles xmlns="http://www.onvif.org/ver10/media/wsdl"/>"#, true)?;
     let list = parse_profiles(&profiles).ok_or(Fail::Other("the camera did not list its video streams".into()))?;
-    let (main, sub) = pick(&list).ok_or(Fail::Other("the camera did not list its video streams".into()))?;
     let uri = |p: &Profile| -> Result<String, Fail> {
         let b = format!(
             r#"<GetStreamUri xmlns="http://www.onvif.org/ver10/media/wsdl"><StreamSetup><Stream xmlns="http://www.onvif.org/ver10/schema">RTP-Unicast</Stream><Transport xmlns="http://www.onvif.org/ver10/schema"><Protocol>RTSP</Protocol></Transport></StreamSetup><ProfileToken>{}</ProfileToken></GetStreamUri>"#,
@@ -260,19 +260,44 @@ pub fn describe(cam: &mut Camera) -> Result<(), Fail> {
         let u = text(d.root(), "Uri").ok_or(Fail::Other("the camera gave no video address".into()))?;
         Ok(rehost(&u, &cam.host))
     };
-    let main_url = uri(main)?;
-    let sub_url = sub.map(&uri).transpose()?.unwrap_or_default();
+    let mut model = String::new();
     if let Ok(info) = c.post(&c.device(), r#"<GetDeviceInformation xmlns="http://www.onvif.org/ver10/device/wsdl"/>"#, true)
         && let Ok(d) = Document::parse(&info)
     {
-        cam.model = [text(d.root(), "Manufacturer"), text(d.root(), "Model")].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        model = [text(d.root(), "Manufacturer"), text(d.root(), "Model")].into_iter().flatten().collect::<Vec<_>>().join(" ");
     }
-    cam.main_url = main_url;
-    cam.sub_url = sub_url;
-    cam.profile = main.token.clone();
-    cam.ptz = ptz.is_some() && main.ptz;
-    cam.ptz_url = ptz.unwrap_or_default();
-    Ok(())
+    let mut out = vec![];
+    for group in by_source(&list).into_iter().take(16) {
+        let Some((main, sub)) = pick(&group) else { continue };
+        // One empty channel must not hide the others.
+        let main_url = match uri(main) {
+            Ok(u) => u,
+            Err(Fail::Denied) => return Err(Fail::Denied),
+            Err(_) => continue,
+        };
+        out.push(Camera {
+            main_url,
+            sub_url: sub.and_then(|p| uri(p).ok()).unwrap_or_default(),
+            profile: main.token.clone(),
+            ptz: ptz.is_some() && main.ptz,
+            ptz_url: ptz.clone().unwrap_or_default(),
+            model: model.clone(),
+            ..cam.clone()
+        });
+    }
+    if out.is_empty() { Err(Fail::Other("the camera did not list its video streams".into())) } else { Ok(out) }
+}
+
+/// Streams that show the same picture belong together.
+fn by_source(list: &[Profile]) -> Vec<Vec<Profile>> {
+    let mut groups: Vec<Vec<Profile>> = vec![];
+    for p in list {
+        match groups.iter_mut().find(|g| g[0].source == p.source) {
+            Some(g) => g.push(p.clone()),
+            None => groups.push(vec![p.clone()]),
+        }
+    }
+    groups
 }
 
 fn rehost(url: &str, host: &str) -> String {
@@ -285,6 +310,7 @@ fn rehost(url: &str, host: &str) -> String {
 #[derive(Debug, Clone, PartialEq)]
 struct Profile {
     token: String,
+    source: String,
     width: u32,
     height: u32,
     ptz: bool,
@@ -300,6 +326,7 @@ fn parse_profiles(xml: &str) -> Option<Vec<Profile>> {
                 let n = |k| text(enc, k).and_then(|t| t.parse().ok()).unwrap_or(0);
                 Some(Profile {
                     token: p.attribute("token")?.into(),
+                    source: text(p, "SourceToken").unwrap_or_default(),
                     width: n("Width"),
                     height: n("Height"),
                     ptz: p.descendants().any(|n| n.tag_name().name() == "PTZConfiguration"),
@@ -318,39 +345,95 @@ fn pick(list: &[Profile]) -> Option<(&Profile, Option<&Profile>)> {
     Some((main, sub))
 }
 
-/// Usual (full, small) video addresses by brand, for cameras with ONVIF switched off.
+/// Usual (full, small) video addresses by brand, for devices with ONVIF switched off. N is the channel.
 const USUAL: [(&str, &str); 3] = [
-    ("/unicast/c1/s0/live", "/unicast/c1/s1/live"),                                             // Uniview, Uniarch
-    ("/Streaming/Channels/101", "/Streaming/Channels/102"),                                     // Hikvision, EZVIZ
-    ("/cam/realmonitor?channel=1&subtype=0", "/cam/realmonitor?channel=1&subtype=1"), // Dahua, Imou
+    ("/unicast/cN/s0/live", "/unicast/cN/s1/live"),                                                 // Uniview, Uniarch
+    ("/Streaming/Channels/N01", "/Streaming/Channels/N02"),                                         // Hikvision, EZVIZ
+    ("/cam/realmonitor?channel=N&subtype=0", "/cam/realmonitor?channel=N&subtype=1"), // Dahua, Imou
 ];
 
-/// Works out how to talk to a camera, then proves it by fetching one picture.
-pub fn setup(cam: &mut Camera) -> Result<Vec<u8>, String> {
-    let why = match describe(cam) {
-        Ok(()) => match test_picture(cam) {
-            Err(e) if e != crate::stream::DENIED => e,
-            r => return r,
-        },
-        Err(_) => String::new(),
-    };
-    let mut first = None;
-    for (main, sub) in USUAL {
-        cam.main_url = format!("rtsp://{}:554{main}", cam.host);
-        cam.sub_url = format!("rtsp://{}:554{sub}", cam.host);
-        match test_picture(cam) {
-            Ok(p) => return Ok(p),
-            // A refused login or a silent camera will not improve with another address,
-            // and more wrong logins would lock the account.
-            Err(e) if e == crate::stream::DENIED || e.contains("not answering") || e.contains("refused") => {
-                first = Some(e);
-                break;
-            }
-            Err(e) => first = first.or(Some(e)),
+pub type Tried = (Camera, Result<Vec<u8>, String>);
+
+/// Works out how to talk to a camera or recorder, then proves it by fetching a picture from each source.
+pub fn setup(cam: &Camera) -> Result<Vec<Tried>, String> {
+    use crate::stream::{DENIED, WRONG_ADDRESS};
+    let mut why = None;
+    if let Ok(list) = describe(cam) {
+        let mut tried = pictures(list);
+        if let [(only, Ok(_))] = &tried[..]
+            && let Some(other) = second_lens(only)
+            && let Ok(png) = test_picture(&other)
+        {
+            tried.push((other, Ok(png)));
+        }
+        if tried.iter().any(|t| t.1.is_ok()) {
+            return Ok(tried);
+        }
+        why = tried.into_iter().find_map(|t| t.1.err());
+        if why.as_deref() == Some(DENIED) {
+            return Err(DENIED.into());
         }
     }
-    (cam.main_url, cam.sub_url) = Default::default();
-    Err(if why.is_empty() { first.unwrap_or_default() } else { why })
+    let at = |(main, sub): (&str, &str), n: u32| {
+        let u = |p: &str| format!("rtsp://{}:554{}", cam.host, p.replace('N', &n.to_string()));
+        Camera { main_url: u(main), sub_url: u(sub), ..cam.clone() }
+    };
+    for (i, brand) in USUAL.into_iter().enumerate() {
+        let first = at(brand, 1);
+        let r = test_picture(&first);
+        match &r {
+            // A refused login or a silent camera will not improve with another address,
+            // and more wrong logins would lock the account.
+            Err(e) if e == DENIED || e.contains("not answering") || e.contains("refused") => return Err(e.clone()),
+            Err(e) if e == WRONG_ADDRESS => {
+                why = why.or(Some(e.clone()));
+                continue;
+            }
+            _ => {}
+        }
+        let mut tried = vec![(first, r)];
+        if i == 1 {
+            // This brand's recorders use the same addresses with other channel numbers. The first may be empty.
+            for pair in [[2, 3], [4, 5], [6, 7], [8, 9]] {
+                let more = pictures(pair.map(|n| at(brand, n)).to_vec());
+                let end = more.iter().all(|t| t.1.is_err());
+                tried.extend(more);
+                if end {
+                    break;
+                }
+            }
+            while tried.len() > 1 && tried.last().is_some_and(|t| t.1.is_err()) {
+                tried.pop();
+            }
+        }
+        if tried.iter().any(|t| t.1.is_ok()) {
+            return Ok(tried);
+        }
+        why = tried.into_iter().find_map(|t| t.1.err()).or(why);
+    }
+    Err(why.unwrap_or_default())
+}
+
+/// Hikvision and EZVIZ cameras with two lenses may list only the first one.
+/// The second then answers on the next channel of the same address.
+fn second_lens(c: &Camera) -> Option<Camera> {
+    let next = |u: &str| {
+        let u = u.split('?').next()?;
+        [("/Streaming/Channels/10", "/Streaming/Channels/20"), ("/ch1/", "/ch2/")].iter().find(|(a, _)| u.contains(a)).map(|(a, b)| u.replacen(a, b, 1))
+    };
+    Some(Camera { main_url: next(&c.main_url)?, sub_url: next(&c.sub_url).unwrap_or_default(), ptz: false, ..c.clone() })
+}
+
+/// Tries each source, two at a time so a small recorder is not overwhelmed.
+fn pictures(list: Vec<Camera>) -> Vec<Tried> {
+    let mut out = vec![];
+    for pair in list.chunks(2) {
+        std::thread::scope(|s| {
+            let jobs: Vec<_> = pair.iter().map(|c| s.spawn(move || (c.clone(), test_picture(c)))).collect();
+            out.extend(jobs.into_iter().filter_map(|j| j.join().ok()));
+        });
+    }
+    out
 }
 
 /// One small PNG from the camera.
@@ -361,7 +444,7 @@ pub fn test_picture(cam: &Camera) -> Result<Vec<u8>, String> {
     let mut cmd = crate::proc::ffmpeg();
     cmd.args(crate::stream::input_args(&cam.main_auth()));
     cmd.args(["-map", "0:v:0", "-frames:v", "1", "-vf", "scale=640:-2", "-update", "1", "-y"]).arg(&out);
-    let r = crate::recorder::finish(cmd, Duration::from_secs(20), &cam.password);
+    let r = crate::recorder::finish(cmd, Duration::from_secs(12), &cam.password);
     let png = std::fs::read(&out);
     let _ = std::fs::remove_file(&out);
     r?;
@@ -425,6 +508,24 @@ mod tests {
         let (m, s) = pick(&l).unwrap();
         assert_eq!((m.token.as_str(), m.ptz, s.unwrap().token.as_str()), ("m", true, "s"));
         assert_eq!(rehost("rtsp://a:b@192.168.1.13/unicast/c1/s0/live?x", "10.0.0.9"), "rtsp://10.0.0.9:554/unicast/c1/s0/live?x");
+    }
+
+    #[test]
+    fn second_lens_addresses() {
+        let c = |m: &str, s: &str| Camera { main_url: m.into(), sub_url: s.into(), ..Default::default() };
+        let o = second_lens(&c("rtsp://h:554/Streaming/Channels/101?transportmode=unicast&profile=Profile_1", "rtsp://h:554/Streaming/Channels/102")).unwrap();
+        assert_eq!((o.main_url.as_str(), o.sub_url.as_str()), ("rtsp://h:554/Streaming/Channels/201", "rtsp://h:554/Streaming/Channels/202"));
+        assert_eq!(second_lens(&c("rtsp://h:554/h264/ch1/main/av_stream", "")).unwrap().main_url, "rtsp://h:554/h264/ch2/main/av_stream");
+        assert!(second_lens(&c("rtsp://h:554/unicast/c1/s0/live", "")).is_none());
+    }
+
+    #[test]
+    fn keeps_a_recorders_cameras_apart() {
+        let p = |t: &str, src: &str, w: u32| format!("<Profiles token='{t}'><VideoSourceConfiguration><SourceToken>{src}</SourceToken></VideoSourceConfiguration><VideoEncoderConfiguration><Width>{w}</Width><Height>{}</Height></VideoEncoderConfiguration></Profiles>", w * 9 / 16);
+        let x = format!("<a>{}{}{}{}</a>", p("1m", "v1", 1920), p("1s", "v1", 640), p("2m", "v2", 2560), p("2s", "v2", 704));
+        let g = by_source(&parse_profiles(&x).unwrap());
+        let picks: Vec<_> = g.iter().map(|g| pick(g).unwrap()).map(|(m, s)| (m.token.as_str(), s.unwrap().token.as_str())).collect();
+        assert_eq!(picks, [("1m", "1s"), ("2m", "2s")]);
     }
 
     #[test]

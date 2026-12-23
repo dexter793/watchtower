@@ -217,6 +217,7 @@ fn supervise(spec: Spec, sh: Arc<Shared>, ctx: egui::Context) {
     }
 }
 
+pub const WRONG_ADDRESS: &str = "The camera is there, but this video address is not";
 pub const DENIED: &str = "Wrong user name or password";
 
 /// Turns ffmpeg's messages into something a person can act on. Never contains the password.
@@ -227,7 +228,7 @@ pub fn explain(lines: &[String], password: &str) -> String {
         return DENIED.into();
     }
     if has("404 not found") || has("454 session") {
-        return "The camera is there, but this video address is not".into();
+        return WRONG_ADDRESS.into();
     }
     if has("453 not enough") || has("503 service") {
         return "The camera has too many viewers connected".into();
@@ -239,7 +240,7 @@ pub fn explain(lines: &[String], password: &str) -> String {
         return "The camera is not answering on the network".into();
     }
     if has("reset by peer") || has("broken pipe") || has("error number -10054") {
-        return "The network dropped the connection".into();
+        return "The camera closed the connection without sending video".into();
     }
     let last = lines.iter().rev().find(|l| l.to_lowercase().contains("error")).or(lines.last());
     match last {
