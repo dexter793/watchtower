@@ -118,7 +118,9 @@ fn record_play_export_snapshot() {
     let jpg = recorder::snapshot(&c, &root.join("snaps")).unwrap();
     let b = std::fs::read(jpg).unwrap();
     assert!(b.len() > 5000 && b.starts_with(&[0xff, 0xd8]));
-    std::fs::remove_dir_all(root).unwrap();
+    // Windows cannot delete files that are still open: close the players first.
+    drop((p, still, r, live));
+    wait("files to be released", 10, || std::fs::remove_dir_all(&root).is_ok());
 }
 
 /// Unplugs every camera, so it runs on its own (see tests/run.sh).
@@ -144,8 +146,7 @@ fn comes_back_after_an_outage() {
     let kinds: Vec<_> = log.recent(50, |e| e.cam == 77 && matches!(e.kind, Kind::Online | Kind::Offline)).iter().map(|e| e.kind).collect();
     assert_eq!(kinds[..3], [Kind::Online, Kind::Offline, Kind::Online]);
     drop((r, s));
-    std::thread::sleep(Duration::from_secs(2));
-    std::fs::remove_dir_all(root).unwrap();
+    wait("files to be released", 10, || std::fs::remove_dir_all(&root).is_ok());
 }
 
 /// Clicks through the real interface like a person would. Moves cameras, so it has its own rig.
@@ -236,7 +237,9 @@ fn clicks_through_the_interface() {
     fill(&mut h, "Password", "t3st@p#ss");
     click(&mut h, "Connect");
     until(&mut h, "the connection", 25, |a| a.dialog.as_ref().is_some_and(|d| d.proven.is_some()));
-    fill(&mut h, "Name", "Back office");
+    // The cursor is already in the name box: just type.
+    h.run_steps(30);
+    h.event(egui::Event::Text("Back office".into()));
     h.run_steps(6);
     // The dialog's own button comes after the one on the page behind it.
     h.get_all_by_label("Add camera").last().unwrap().click();
