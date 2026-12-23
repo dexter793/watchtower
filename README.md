@@ -4,9 +4,8 @@ A light Windows app for watching and recording network security cameras. Made fo
 
 ## Install
 
-1. Sign in to GitHub in the browser on the office computer.
-2. Open **Releases** on the right of this page and download `WatchTower-Setup.exe`.
-3. Open it. Windows may say it does not know the publisher: choose **More info**, then **Run anyway**.
+1. Download [WatchTower-Setup.exe](https://github.com/dexter793/watchtower/releases/latest/download/WatchTower-Setup.exe).
+2. Open it. Windows may say it does not know the publisher: choose **More info**, then **Run anyway**.
 
 To update, download the newer setup file and open it. Cameras, settings and recordings stay.
 
