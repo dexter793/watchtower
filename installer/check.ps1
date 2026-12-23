@@ -9,7 +9,8 @@ if (-not (Test-Path "$app\WatchTower.exe")) { throw "It did not install" }
 gh release download $env:MEDIAMTX_VERSION -R bluenviron/mediamtx -p "mediamtx_*_windows_amd64.zip" -O mtx.zip
 7z x -y mtx.zip -omtx | Out-Null
 $env:UPDATE_FILE = "$root\dist\WatchTower-Setup.exe"
-$rig = Start-Process -PassThru -NoNewWindow python "-u tests/rig/rig.py $app\ffmpeg.exe mtx\mediamtx.exe 8674" -RedirectStandardOutput rig.log
+# Not the installed ffmpeg: an update closes every program that uses the installed files.
+$rig = Start-Process -PassThru -NoNewWindow python "-u tests/rig/rig.py dist\WatchTower\ffmpeg.exe mtx\mediamtx.exe 8674" -RedirectStandardOutput rig.log
 foreach ($i in 1..80) { if ((Test-Path rig.log) -and (Get-Content rig.log -Raw) -match "ready") { break }; Start-Sleep -Milliseconds 250 }
 if ($rig.HasExited) { throw "The simulated cameras did not start" }
 
